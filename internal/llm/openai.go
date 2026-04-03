@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/tools"
 )
 
 type Client struct {

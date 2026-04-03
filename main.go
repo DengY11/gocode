@@ -5,7 +5,7 @@ import (
 	"log"
 	"os"
 
-	"minimalclaudecode/internal/app"
+	"minicodex/internal/app"
 )
 
 func main() {

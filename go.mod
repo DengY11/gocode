@@ -1,4 +1,4 @@
-module minimalclaudecode
+module minicodex
 
 go 1.26
 

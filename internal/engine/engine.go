@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"minimalclaudecode/internal/agent"
-	"minimalclaudecode/internal/llm"
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/agent"
+	"minicodex/internal/llm"
+	"minicodex/internal/tools"
 )
 
 type QueryEngine struct {

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"minimalclaudecode/internal/llm"
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/llm"
+	"minicodex/internal/tools"
 )
 
 const (

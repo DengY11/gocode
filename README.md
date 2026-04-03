@@ -1,6 +1,8 @@
-# Minimal Claude Code in Go
+# Minimal codex in Go
 
-This project is a minimal Go recreation of a `Claude Code`-style local coding agent.
+![Run Screenshot](./run.png)
+
+This project is a minimal Go recreation of a `Codex`-style local coding agent.
 
 It includes:
 
@@ -42,3 +44,4 @@ This is intentionally minimal:
 - the UI is intentionally similar in terminal layout, not a byte-for-byte clone of Codex
 
 The point is to reproduce the shape of Claude Code, not its full capability.
+

@@ -6,10 +6,10 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"minimalclaudecode/internal/agent"
-	"minimalclaudecode/internal/engine"
-	"minimalclaudecode/internal/llm"
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/agent"
+	"minicodex/internal/engine"
+	"minicodex/internal/llm"
+	"minicodex/internal/tools"
 )
 
 type App struct {

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/tools"
 )
 
 func TestRunAgentExecutesToolLoop(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalclaudecode/internal/llm"
+	"minicodex/internal/llm"
 )
 
 const (

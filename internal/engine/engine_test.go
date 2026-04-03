@@ -6,9 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"minimalclaudecode/internal/agent"
-	"minimalclaudecode/internal/llm"
-	"minimalclaudecode/internal/tools"
+	"minicodex/internal/agent"
+	"minicodex/internal/llm"
+	"minicodex/internal/tools"
 )
 
 type stubWorker struct {

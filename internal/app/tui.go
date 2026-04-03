@@ -13,8 +13,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"minimalclaudecode/internal/engine"
-	"minimalclaudecode/internal/llm"
+	"minicodex/internal/engine"
+	"minicodex/internal/llm"
 )
 
 var (
