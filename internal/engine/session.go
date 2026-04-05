@@ -18,6 +18,9 @@ const (
 	defaultCompactThreshold = 14
 	defaultCompactKeepLast  = 6
 	memoryLookbackMessages  = 8
+	workingMemoryTraceItems = 6
+	workingMemoryUserItems  = 3
+	workingMemoryTextLimit  = 240
 
 	transcriptKindMessage         = "message"
 	transcriptKindCompactBoundary = "compact_boundary"
@@ -73,9 +76,8 @@ type Session struct {
 	updatedAt        time.Time
 }
 
-type memoryUpdate struct {
+type sessionMemoryUpdate struct {
 	SessionMemory string `json:"session_memory"`
-	WorkingMemory string `json:"working_memory"`
 }
 
 func NewStore() (*Store, error) {
@@ -341,13 +343,13 @@ func (s *Session) PromptHistory() []llm.Message {
 	return out
 }
 
-func (s *Session) UpdateMemories(ctx context.Context) error {
+func (s *Session) UpdateSessionMemory(ctx context.Context) error {
 	s.mu.RLock()
 	client := s.client
 	entries := cloneEntries(s.entries)
 	info := s.Info()
 	existingSessionMemory := s.sessionMemory
-	existingWorkingMemory := s.workingMemory
+	workingMemory := s.workingMemory
 	s.mu.RUnlock()
 
 	if client == nil {
@@ -360,37 +362,61 @@ func (s *Session) UpdateMemories(ctx context.Context) error {
 	}
 
 	raw, err := client.CompleteText(ctx, llm.TextRequest{
-		System: `You maintain two concise memories for a coding agent session.
+		System: `You maintain concise session memory for a coding agent.
 Return strict JSON only with this exact shape:
-{"session_memory":"...","working_memory":"..."}
+{"session_memory":"..."}
 Rules:
-- session_memory: durable facts, decisions, constraints, preferences, important files, and project context that remain useful in later turns
-- working_memory: current task state, active plan, progress, blockers, and next steps; clear stale finished work
-- keep both concise and information-dense
+- session_memory stores durable facts, decisions, constraints, preferences, important files, and project context that remain useful in later turns
+- do not repeat transient step-by-step status that belongs in working memory
+- keep the memory concise and information-dense
 - merge with existing memory when still relevant
-- use an empty string when a memory section should be empty`,
-		Input: buildMemoryUpdateInput(existingSessionMemory, existingWorkingMemory, recent),
+- use an empty string when session memory should be empty`,
+		Input: buildSessionMemoryUpdateInput(existingSessionMemory, workingMemory, recent),
 	})
 	if err != nil {
 		return nil
 	}
 
-	update, ok := parseMemoryUpdate(raw)
+	update, ok := parseSessionMemoryUpdate(raw)
 	if !ok {
 		return nil
 	}
 
 	sessionMemory := strings.TrimSpace(update.SessionMemory)
-	workingMemory := strings.TrimSpace(update.WorkingMemory)
-	if sessionMemory == strings.TrimSpace(existingSessionMemory) &&
-		workingMemory == strings.TrimSpace(existingWorkingMemory) {
+	if sessionMemory == strings.TrimSpace(existingSessionMemory) {
 		return nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessionMemory = sessionMemory
-	s.workingMemory = workingMemory
+	s.updatedAt = time.Now().UTC()
+	return s.store.writeSession(
+		info.ID,
+		info.ParentID,
+		s.entries,
+		info.CreatedAt,
+		s.updatedAt,
+		s.sessionMemory,
+		s.workingMemory,
+	)
+}
+
+func (s *Session) UpdateWorkingMemory(input, reply string, trace []string) error {
+	s.mu.RLock()
+	info := s.Info()
+	entries := cloneEntries(s.entries)
+	existing := s.workingMemory
+	s.mu.RUnlock()
+
+	next := buildWorkingMemory(input, reply, trace, entries)
+	if next == strings.TrimSpace(existing) {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workingMemory = next
 	s.updatedAt = time.Now().UTC()
 	return s.store.writeSession(
 		info.ID,
@@ -676,7 +702,7 @@ func recentPromptMessages(entries []transcriptEntry, limit int) []llm.Message {
 	return out
 }
 
-func buildMemoryUpdateInput(sessionMemory, workingMemory string, recent []llm.Message) string {
+func buildSessionMemoryUpdateInput(sessionMemory, workingMemory string, recent []llm.Message) string {
 	var builder strings.Builder
 	builder.WriteString("Existing session memory:\n")
 	builder.WriteString(firstNonEmpty(strings.TrimSpace(sessionMemory), "(empty)"))
@@ -687,13 +713,13 @@ func buildMemoryUpdateInput(sessionMemory, workingMemory string, recent []llm.Me
 	return builder.String()
 }
 
-func parseMemoryUpdate(raw string) (memoryUpdate, bool) {
+func parseSessionMemoryUpdate(raw string) (sessionMemoryUpdate, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return memoryUpdate{}, false
+		return sessionMemoryUpdate{}, false
 	}
 
-	var update memoryUpdate
+	var update sessionMemoryUpdate
 	if err := json.Unmarshal([]byte(raw), &update); err == nil {
 		return update, true
 	}
@@ -701,12 +727,45 @@ func parseMemoryUpdate(raw string) (memoryUpdate, bool) {
 	start := strings.Index(raw, "{")
 	end := strings.LastIndex(raw, "}")
 	if start < 0 || end <= start {
-		return memoryUpdate{}, false
+		return sessionMemoryUpdate{}, false
 	}
 	if err := json.Unmarshal([]byte(raw[start:end+1]), &update); err != nil {
-		return memoryUpdate{}, false
+		return sessionMemoryUpdate{}, false
 	}
 	return update, true
+}
+
+func buildWorkingMemory(input, reply string, trace []string, entries []transcriptEntry) string {
+	var builder strings.Builder
+	builder.WriteString("Active task\n")
+	builder.WriteString("- current user request: ")
+	builder.WriteString(truncateInline(input, workingMemoryTextLimit))
+	builder.WriteString("\n")
+	builder.WriteString("- execution mode: ")
+	builder.WriteString(detectExecutionMode(trace))
+	builder.WriteString("\n")
+	builder.WriteString("- latest assistant outcome: ")
+	builder.WriteString(truncateInline(firstLine(reply), workingMemoryTextLimit))
+
+	userRequests := recentUserRequests(entries, workingMemoryUserItems)
+	if len(userRequests) > 0 {
+		builder.WriteString("\n\nRecent user requests")
+		for _, item := range userRequests {
+			builder.WriteString("\n- ")
+			builder.WriteString(truncateInline(item, workingMemoryTextLimit))
+		}
+	}
+
+	traceItems := lastTraceItems(trace, workingMemoryTraceItems)
+	if len(traceItems) > 0 {
+		builder.WriteString("\n\nRecent process")
+		for _, item := range traceItems {
+			builder.WriteString("\n- ")
+			builder.WriteString(truncateInline(item, workingMemoryTextLimit))
+		}
+	}
+
+	return strings.TrimSpace(builder.String())
 }
 
 func compactableOlderSegment(messages []promptHistoryMessage) (int, []llm.Message) {
@@ -755,6 +814,84 @@ func isMessageEntry(entry transcriptEntry) bool {
 
 func isCompactBoundaryEntry(entry transcriptEntry) bool {
 	return normalizeTranscriptEntry(entry).Kind == transcriptKindCompactBoundary
+}
+
+func detectExecutionMode(trace []string) string {
+	for _, item := range trace {
+		if strings.Contains(strings.ToLower(item), "started planning") ||
+			strings.Contains(strings.ToLower(item), "plan step") ||
+			strings.Contains(strings.ToLower(item), "switched to plan mode") {
+			return "planned"
+		}
+	}
+	return "direct"
+}
+
+func recentUserRequests(entries []transcriptEntry, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+
+	out := make([]string, 0, limit)
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if !isMessageEntry(entry) || entry.Role != "user" {
+			continue
+		}
+		text := strings.TrimSpace(entry.Text)
+		if text == "" {
+			continue
+		}
+		out = append(out, text)
+		if len(out) >= limit {
+			break
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+func lastTraceItems(trace []string, limit int) []string {
+	if limit <= 0 || len(trace) == 0 {
+		return nil
+	}
+	if len(trace) > limit {
+		trace = trace[len(trace)-limit:]
+	}
+	out := make([]string, 0, len(trace))
+	for _, item := range trace {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func firstLine(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if idx := strings.Index(text, "\n"); idx >= 0 {
+		return text[:idx]
+	}
+	return text
+}
+
+func truncateInline(text string, limit int) string {
+	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	if limit <= 0 || len([]rune(text)) <= limit {
+		return text
+	}
+	runes := []rune(text)
+	if limit <= 1 {
+		return string(runes[:limit])
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 func formatMessagesForSummary(messages []llm.Message) string {

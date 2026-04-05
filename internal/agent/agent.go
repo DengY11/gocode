@@ -15,7 +15,12 @@ const (
 	defaultSystemPrompt = `You are a minimal local coding agent.
 
 You can inspect the workspace, list files, search text, read files, and write files.
-Use tools when they materially help. Keep answers concise and task-focused.`
+Use tools when they materially help. Keep answers concise and task-focused.
+
+Decide whether the request should be handled directly or with an execution plan:
+- answer directly for greetings, simple explanations, straightforward Q&A, and small single-step tasks
+- only require planning for larger, multi-step, ambiguous, or implementation-heavy requests that will likely need multiple coordinated actions
+- if planning is required, do not start the work yet; respond with exactly [[PLAN_REQUIRED]] followed by one short sentence explaining why`
 
 	summarizerPrompt = `You are a lead agent.
 
@@ -24,6 +29,8 @@ Mention important failures, retries, conflicts, or unfinished work explicitly.`
 
 	maxStepRetries = 5
 )
+
+const planRequiredPrefix = "[[PLAN_REQUIRED]]"
 
 type RunResult struct {
 	Reply string
@@ -94,12 +101,14 @@ func (c *Coordinator) Run(ctx context.Context, input string, history []llm.Messa
 
 	if strings.HasPrefix(lowered, "team:") {
 		trimmed = strings.TrimSpace(trimmed[len("team:"):])
+		progress.Report(ctx, "decision", "leader forced plan mode from team: prefix")
+		return c.runPlanned(ctx, trimmed, history, trace)
 	}
 
-	return c.runPlanned(ctx, trimmed, history, trace)
+	return c.runDirectOrPlanned(ctx, trimmed, history, trace)
 }
 
-func (c *Coordinator) runPlanned(ctx context.Context, input string, history []llm.Message, trace []string) (RunResult, error) {
+func (c *Coordinator) runDirectOrPlanned(ctx context.Context, input string, history []llm.Message, trace []string) (RunResult, error) {
 	if c == nil || c.worker == nil {
 		return RunResult{}, &RunError{
 			Err:   fmt.Errorf("worker is not configured"),
@@ -107,7 +116,7 @@ func (c *Coordinator) runPlanned(ctx context.Context, input string, history []ll
 		}
 	}
 	if c.client == nil || c.planner == nil {
-		trace = appendTraceWithProgress(ctx, trace, "plan", "planner unavailable; ran single worker task")
+		trace = appendTraceWithProgress(ctx, trace, "decision", "planner unavailable; ran single worker task")
 		result, err := c.worker.Execute(ctx, input, history)
 		if err != nil {
 			return RunResult{}, &RunError{
@@ -119,8 +128,26 @@ func (c *Coordinator) runPlanned(ctx context.Context, input string, history []ll
 		return result, nil
 	}
 
-	trace = appendTraceWithProgress(ctx, trace, "leader", "leader started planning")
+	trace = appendTraceWithProgress(ctx, trace, "decision", "leader evaluating whether planning is needed")
+	result, err := c.worker.Execute(ctx, input, history)
+	if err != nil {
+		return RunResult{}, &RunError{
+			Err:   err,
+			Trace: trace,
+		}
+	}
+	if !requiresPlan(result.Reply) {
+		trace = appendTraceWithProgress(ctx, trace, "decision", "leader chose direct mode")
+		result.Trace = append(trace, result.Trace...)
+		return result, nil
+	}
 
+	trace = appendTraceWithProgress(ctx, trace, "decision", explainPlanDecision(result.Reply))
+	return c.runPlanned(ctx, input, history, trace)
+}
+
+func (c *Coordinator) runPlanned(ctx context.Context, input string, history []llm.Message, trace []string) (RunResult, error) {
+	trace = appendTraceWithProgress(ctx, trace, "leader", "leader started planning")
 	plan, err := c.planner.CreatePlan(ctx, input, history)
 	if err != nil {
 		trace = appendTraceWithProgress(ctx, trace, "plan", "planner failed; falling back to built-in plan")
@@ -345,4 +372,20 @@ func (w *LLMWorker) Execute(ctx context.Context, input string, history []llm.Mes
 		Reply: response.Text,
 		Trace: trace,
 	}, nil
+}
+
+func requiresPlan(reply string) bool {
+	return strings.HasPrefix(strings.TrimSpace(reply), planRequiredPrefix)
+}
+
+func explainPlanDecision(reply string) string {
+	trimmed := strings.TrimSpace(reply)
+	if !strings.HasPrefix(trimmed, planRequiredPrefix) {
+		return "leader switched to plan mode"
+	}
+	reason := strings.TrimSpace(strings.TrimPrefix(trimmed, planRequiredPrefix))
+	if reason == "" {
+		return "leader switched to plan mode"
+	}
+	return "leader switched to plan mode: " + reason
 }

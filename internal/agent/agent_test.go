@@ -22,12 +22,32 @@ func (p stubPlanner) CreatePlan(context.Context, string, []llm.Message) (Plan, e
 }
 
 type scriptedWorker struct {
-	calls   []string
-	failFor map[string]int
+	calls             []string
+	failFor           map[string]int
+	planRequired      bool
+	directReply       string
+	planDecisionCalls int
 }
 
 func (w *scriptedWorker) Execute(_ context.Context, input string, _ []llm.Message) (RunResult, error) {
 	w.calls = append(w.calls, input)
+	if !strings.Contains(input, "Current step:\n") {
+		if w.planRequired {
+			w.planDecisionCalls++
+			return RunResult{
+				Reply: planRequiredPrefix + " requires multiple coordinated steps",
+				Trace: []string{"worker requested planning"},
+			}, nil
+		}
+		reply := w.directReply
+		if strings.TrimSpace(reply) == "" {
+			reply = "direct answer"
+		}
+		return RunResult{
+			Reply: reply,
+			Trace: []string{"worker answered without tool use"},
+		}, nil
+	}
 	step := detectStep(input)
 	if remaining := w.failFor[step]; remaining > 0 {
 		w.failFor[step] = remaining - 1
@@ -52,6 +72,7 @@ func detectStep(input string) string {
 
 func TestCoordinatorRunExecutesPlanSequentiallyWithRetries(t *testing.T) {
 	worker := &scriptedWorker{
+		planRequired: true,
 		failFor: map[string]int{
 			"inspect": 1,
 		},
@@ -73,14 +94,20 @@ func TestCoordinatorRunExecutesPlanSequentiallyWithRetries(t *testing.T) {
 		t.Fatalf("Run returned error: %v", err)
 	}
 
-	if len(worker.calls) != 3 {
-		t.Fatalf("expected 3 worker calls, got %d", len(worker.calls))
+	if len(worker.calls) != 4 {
+		t.Fatalf("expected 4 worker calls, got %d", len(worker.calls))
 	}
-	if !strings.Contains(worker.calls[2], "Completed steps so far:\nStep 1 - inspect\ninspect ok") {
-		t.Fatalf("expected later step to include prior step context, got %q", worker.calls[2])
+	if worker.planDecisionCalls != 1 {
+		t.Fatalf("expected 1 plan decision call, got %d", worker.planDecisionCalls)
+	}
+	if !strings.Contains(worker.calls[3], "Completed steps so far:\nStep 1 - inspect\ninspect ok") {
+		t.Fatalf("expected later step to include prior step context, got %q", worker.calls[3])
 	}
 	if !strings.Contains(result.Reply, "Completed plan: ship change") {
 		t.Fatalf("expected local summary reply, got %q", result.Reply)
+	}
+	if !containsTrace(result.Trace, "leader switched to plan mode") {
+		t.Fatalf("expected plan mode decision trace, got %#v", result.Trace)
 	}
 	if !containsTrace(result.Trace, "step 1/2 attempt 1 failed") {
 		t.Fatalf("expected retry trace, got %#v", result.Trace)
@@ -89,6 +116,7 @@ func TestCoordinatorRunExecutesPlanSequentiallyWithRetries(t *testing.T) {
 
 func TestCoordinatorRunStopsAfterFiveAttempts(t *testing.T) {
 	worker := &scriptedWorker{
+		planRequired: true,
 		failFor: map[string]int{
 			"inspect": 5,
 		},
@@ -109,11 +137,40 @@ func TestCoordinatorRunStopsAfterFiveAttempts(t *testing.T) {
 		t.Fatalf("expected Run to fail")
 	}
 
-	if len(worker.calls) != maxStepRetries {
-		t.Fatalf("expected %d worker calls, got %d", maxStepRetries, len(worker.calls))
+	if len(worker.calls) != maxStepRetries+1 {
+		t.Fatalf("expected %d worker calls, got %d", maxStepRetries+1, len(worker.calls))
 	}
 	if !strings.Contains(err.Error(), "failed after 5 attempts") {
 		t.Fatalf("expected final retry error, got %v", err)
+	}
+}
+
+func TestCoordinatorRunAnswersSimpleRequestDirectly(t *testing.T) {
+	worker := &scriptedWorker{
+		directReply: "hello there",
+	}
+	coordinator := &Coordinator{
+		client:  &llm.Client{},
+		worker:  worker,
+		planner: stubPlanner{plan: Plan{Goal: "unused"}},
+	}
+
+	result, err := coordinator.Run(context.Background(), "hello", nil)
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	if result.Reply != "hello there" {
+		t.Fatalf("unexpected direct reply: %q", result.Reply)
+	}
+	if len(worker.calls) != 1 {
+		t.Fatalf("expected 1 worker call, got %d", len(worker.calls))
+	}
+	if containsTrace(result.Trace, "leader started planning") {
+		t.Fatalf("did not expect planning trace for direct reply, got %#v", result.Trace)
+	}
+	if !containsTrace(result.Trace, "leader chose direct mode") {
+		t.Fatalf("expected direct mode trace, got %#v", result.Trace)
 	}
 }
 

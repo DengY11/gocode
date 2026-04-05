@@ -49,14 +49,17 @@ func TestQueryEnginePersistsConversationHistory(t *testing.T) {
 	}
 
 	second := worker.histories[1]
-	if len(second) != 2 {
-		t.Fatalf("expected 2 history messages on second turn, got %d", len(second))
+	if len(second) != 3 {
+		t.Fatalf("expected 3 history messages on second turn, got %d", len(second))
 	}
-	if second[0].Role != "user" || second[0].Text != "hello" {
+	if second[0].Role != "system" || !strings.HasPrefix(second[0].Text, "Working memory:\nActive task") {
 		t.Fatalf("unexpected second-turn history[0]: %#v", second[0])
 	}
-	if second[1].Role != "assistant" || second[1].Text != "echo: hello" {
+	if second[1].Role != "user" || second[1].Text != "hello" {
 		t.Fatalf("unexpected second-turn history[1]: %#v", second[1])
+	}
+	if second[2].Role != "assistant" || second[2].Text != "echo: hello" {
+		t.Fatalf("unexpected second-turn history[2]: %#v", second[2])
 	}
 }
 
@@ -269,7 +272,7 @@ func TestSessionResumePreservesCompactBoundaryProjection(t *testing.T) {
 	}
 }
 
-func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
+func TestSessionMemoryAndProgrammaticWorkingMemoryProjectIntoPrompt(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +284,7 @@ func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
 					"type":"message",
 					"role":"assistant",
 					"content":[
-						{"type":"output_text","text":"{\"session_memory\":\"Project: gocode local agent\\nConstraint: keep changes small\",\"working_memory\":\"Current task: add memory support\\nDone: compact boundary\\nNext: wire memory into prompt\"}"}
+						{"type":"output_text","text":"{\"session_memory\":\"Project: gocode local agent\\nConstraint: keep changes small\"}"}
 					]
 				}
 			]
@@ -309,8 +312,14 @@ func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
 	if err := session.Append("assistant", "implemented compact boundary first"); err != nil {
 		t.Fatalf("Append failed: %v", err)
 	}
-	if err := session.UpdateMemories(context.Background()); err != nil {
-		t.Fatalf("UpdateMemories failed: %v", err)
+	if err := session.UpdateWorkingMemory("add memory support", "implemented compact boundary first", []string{
+		"leader chose direct mode",
+		"worker answered without tool use",
+	}); err != nil {
+		t.Fatalf("UpdateWorkingMemory failed: %v", err)
+	}
+	if err := session.UpdateSessionMemory(context.Background()); err != nil {
+		t.Fatalf("UpdateSessionMemory failed: %v", err)
 	}
 
 	promptHistory := session.PromptHistory()
@@ -320,8 +329,14 @@ func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
 	if promptHistory[0].Role != "system" || !strings.HasPrefix(promptHistory[0].Text, "Session memory:\nProject: gocode local agent") {
 		t.Fatalf("expected session memory prefix, got %#v", promptHistory[0])
 	}
-	if promptHistory[1].Role != "system" || !strings.HasPrefix(promptHistory[1].Text, "Working memory:\nCurrent task: add memory support") {
+	if promptHistory[1].Role != "system" || !strings.HasPrefix(promptHistory[1].Text, "Working memory:\nActive task") {
 		t.Fatalf("expected working memory prefix, got %#v", promptHistory[1])
+	}
+	if !strings.Contains(promptHistory[1].Text, "- current user request: add memory support") {
+		t.Fatalf("expected working memory to include current request, got %#v", promptHistory[1])
+	}
+	if !strings.Contains(promptHistory[1].Text, "- latest assistant outcome: implemented compact boundary first") {
+		t.Fatalf("expected working memory to include latest assistant outcome, got %#v", promptHistory[1])
 	}
 
 	uiMessages := session.Snapshot()
@@ -340,7 +355,7 @@ func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
 	if !strings.HasPrefix(resumedPromptHistory[0].Text, "Session memory:\nProject: gocode local agent") {
 		t.Fatalf("expected resumed session memory, got %#v", resumedPromptHistory[0])
 	}
-	if !strings.HasPrefix(resumedPromptHistory[1].Text, "Working memory:\nCurrent task: add memory support") {
+	if !strings.HasPrefix(resumedPromptHistory[1].Text, "Working memory:\nActive task") {
 		t.Fatalf("expected resumed working memory, got %#v", resumedPromptHistory[1])
 	}
 }
@@ -357,7 +372,7 @@ func TestQueryEngineSecondTurnIncludesSessionAndWorkingMemory(t *testing.T) {
 					"type":"message",
 					"role":"assistant",
 					"content":[
-						{"type":"output_text","text":"{\"session_memory\":\"Remembered: user is extending the agent\",\"working_memory\":\"Current task: improve session memory\"}"}
+						{"type":"output_text","text":"{\"session_memory\":\"Remembered: user is extending the agent\"}"}
 					]
 				}
 			]
@@ -395,8 +410,17 @@ func TestQueryEngineSecondTurnIncludesSessionAndWorkingMemory(t *testing.T) {
 	if second[0].Role != "system" || !strings.HasPrefix(second[0].Text, "Session memory:\nRemembered: user is extending the agent") {
 		t.Fatalf("expected second-turn session memory, got %#v", second[0])
 	}
-	if second[1].Role != "system" || !strings.HasPrefix(second[1].Text, "Working memory:\nCurrent task: improve session memory") {
+	if second[1].Role != "system" || !strings.HasPrefix(second[1].Text, "Working memory:\nActive task") {
 		t.Fatalf("expected second-turn working memory, got %#v", second[1])
+	}
+	if !strings.Contains(second[1].Text, "- current user request: first turn") {
+		t.Fatalf("expected second-turn working memory to include current request, got %#v", second[1])
+	}
+	if !strings.Contains(second[1].Text, "- execution mode: direct") {
+		t.Fatalf("expected second-turn working memory to include execution mode, got %#v", second[1])
+	}
+	if !strings.Contains(second[1].Text, "- latest assistant outcome: echo: first turn") {
+		t.Fatalf("expected second-turn working memory to include latest outcome, got %#v", second[1])
 	}
 	if second[2].Role != "user" || second[2].Text != "first turn" {
 		t.Fatalf("unexpected second-turn history[2]: %#v", second[2])

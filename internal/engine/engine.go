@@ -113,8 +113,10 @@ func (e *QueryEngine) SubmitWithProgress(ctx context.Context, input string, onPr
 
 	progress.Report(ctx, "context", "checking compact boundary")
 	_ = e.session.MaybeCompact(ctx)
+	progress.Report(ctx, "context", "refreshing working memory")
+	_ = e.session.UpdateWorkingMemory(input, run.Reply, run.Trace)
 	progress.Report(ctx, "context", "refreshing session memory")
-	_ = e.session.UpdateMemories(ctx)
+	_ = e.session.UpdateSessionMemory(ctx)
 	progress.Report(ctx, "system", "completed request")
 
 	return Result{

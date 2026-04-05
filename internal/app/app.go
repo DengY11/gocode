@@ -52,7 +52,7 @@ func (a *App) Run(ctx context.Context) error {
 		tea.WithInput(a.in),
 		tea.WithOutput(a.out),
 		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
+		tea.WithMouseAllMotion(),
 	)
 	_, err := program.Run()
 	return err

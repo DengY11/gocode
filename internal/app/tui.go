@@ -2,16 +2,19 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"minicodex/internal/engine"
 	"minicodex/internal/llm"
@@ -48,6 +51,7 @@ var (
 
 var slashCommands = []commandDef{
 	{Name: "/help", Description: "show examples and command help"},
+	{Name: "/copy", Description: "copy last/session/visible content"},
 	{Name: "/tools", Description: "list local tools exposed to the model"},
 	{Name: "/model", Description: "open model picker or run /model <name>"},
 	{Name: "/approve", Description: "approve a pending dangerous command"},
@@ -79,6 +83,11 @@ type queryProgressMsg struct {
 	event progress.Event
 }
 
+type selectionPoint struct {
+	line int
+	col  int
+}
+
 type tuiModel struct {
 	ctx            context.Context
 	engine         *engine.QueryEngine
@@ -91,7 +100,11 @@ type tuiModel struct {
 	pending        bool
 	pendingProcess []string
 	pendingStream  <-chan tea.Msg
+	requestCancel  context.CancelFunc
 	autoScroll     bool
+	selecting      bool
+	selectStart    selectionPoint
+	selectEnd      selectionPoint
 	showModelMenu  bool
 	modelIndex     int
 	commandMatches []commandDef
@@ -143,6 +156,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
+		if next, handled := m.handleSelectionMouse(msg); handled {
+			next.syncViewport()
+			return next, nil
+		}
 		var cmd tea.Cmd
 		m.viewport, cmd = m.viewport.Update(msg)
 		m.autoScroll = m.viewport.AtBottom()
@@ -156,7 +173,26 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch msg.String() {
 		case "ctrl+c":
-			return m, tea.Quit
+			if m.pending && m.requestCancel != nil {
+				m.requestCancel()
+				m.requestCancel = nil
+				m.messages = append(m.messages, chatMessage{
+					role: "system",
+					body: "Canceling active request...",
+				})
+				m.syncViewport()
+				return m, nil
+			}
+			m.messages = append(m.messages, chatMessage{
+				role: "system",
+				body: "No active request to cancel. Use /quit to exit.",
+			})
+			m.syncViewport()
+			return m, nil
+		case "ctrl+y":
+			next := m.copyLatestAssistantMessage()
+			next.syncViewport()
+			return next, nil
 		case "enter":
 			if m.pending {
 				return m, nil
@@ -182,8 +218,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.SetValue("")
 			m.refreshCommandHints()
 			m.syncViewport()
-			stream := makeQueryStream(m.ctx, m.engine, value)
+			requestCtx, cancel := context.WithCancel(m.ctx)
+			stream := makeQueryStream(requestCtx, m.engine, value)
 			m.pendingStream = stream
+			m.requestCancel = cancel
 			return m, waitQueryStreamCmd(stream)
 		}
 
@@ -204,7 +242,16 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pending = false
 		m.pendingProcess = nil
 		m.pendingStream = nil
+		m.requestCancel = nil
 		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) {
+				m.messages = append(m.messages, chatMessage{
+					role: "system",
+					body: "Request canceled.",
+				})
+				m.syncViewport()
+				return m, nil
+			}
 			if pending := m.engine.PendingApproval(); pending != nil {
 				m.messages = append(m.messages, chatMessage{
 					role: "system",
@@ -231,6 +278,9 @@ func (m tuiModel) View() string {
 	body := m.viewport.View()
 	inputArea := m.renderInputArea()
 	footer := mutedStyle.Render(fmt.Sprintf("%s  •  100%% left  •  %s  •  %s", m.client.Model(), shortDir(), m.engine.SessionSummary()))
+	if m.selecting {
+		footer = mutedStyle.Render(fmt.Sprintf("%s  •  selecting text  •  release mouse to copy", m.client.Model()))
+	}
 
 	parts := []string{header, "", body, "", inputArea, "", footer}
 	return pageStyle.Width(m.width).Height(m.height).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
@@ -278,8 +328,26 @@ func (m tuiModel) handleSlashCommand(input string) (tuiModel, tea.Cmd) {
 	case "/help":
 		m.messages = append(m.messages, chatMessage{
 			role: "system",
-			body: "Commands: /help, /tools, /model, /approve, /reject, /sessions, /resume <id>, /fork, /clear, /quit. Example task: team: inspect the project, identify packages, and summarize responsibilities.",
+			body: "Commands: /help, /copy [last|session|visible], /tools, /model, /approve, /reject, /sessions, /resume <id>, /fork, /clear, /quit. Shortcuts: Ctrl+Y copies the latest assistant reply. Ctrl+C cancels the active request. Drag with the left mouse button over the transcript to copy selected text.",
 		})
+	case "/copy":
+		target := "last"
+		if len(fields) > 1 {
+			target = strings.ToLower(strings.TrimSpace(fields[1]))
+		}
+		switch target {
+		case "last":
+			m = m.copyLatestAssistantMessage()
+		case "session", "all":
+			m = m.copySessionText()
+		case "visible", "view":
+			m = m.copyVisibleText()
+		default:
+			m.messages = append(m.messages, chatMessage{
+				role: "error",
+				body: "usage: /copy [last|session|visible]",
+			})
+		}
 	case "/tools":
 		m.messages = append(m.messages, chatMessage{
 			role: "system",
@@ -430,6 +498,46 @@ func (m *tuiModel) syncViewport() {
 	m.viewport.SetYOffset(prevOffset)
 }
 
+func (m tuiModel) handleSelectionMouse(msg tea.MouseMsg) (tuiModel, bool) {
+	switch {
+	case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress:
+		point, ok := m.mouseSelectionPoint(msg)
+		if !ok {
+			return m, false
+		}
+		m.selecting = true
+		m.selectStart = point
+		m.selectEnd = point
+		m.autoScroll = false
+		return m, true
+	case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionMotion:
+		if !m.selecting {
+			return m, false
+		}
+		point, ok := m.mouseSelectionPoint(msg)
+		if ok {
+			m.selectEnd = point
+		}
+		return m, true
+	case msg.Action == tea.MouseActionRelease:
+		if !m.selecting {
+			return m, false
+		}
+		point, ok := m.mouseSelectionPoint(msg)
+		if ok {
+			m.selectEnd = point
+		}
+		selected := m.currentSelectionText()
+		m.selecting = false
+		if strings.TrimSpace(selected) == "" {
+			return m, true
+		}
+		return m.copyText(selected, "Copied selected text to clipboard."), true
+	default:
+		return m, false
+	}
+}
+
 func (m tuiModel) renderHeader() string {
 	topBar := lipgloss.JoinHorizontal(
 		lipgloss.Top,
@@ -504,6 +612,119 @@ func renderMessage(message chatMessage) string {
 	default:
 		return mutedStyle.Render(message.body)
 	}
+}
+
+func (m tuiModel) mouseSelectionPoint(msg tea.MouseMsg) (selectionPoint, bool) {
+	bodyTop := lipgloss.Height(m.renderHeader()) + 1
+	bodyBottom := bodyTop + m.viewport.Height - 1
+	if msg.Y < bodyTop || msg.Y > bodyBottom {
+		return selectionPoint{}, false
+	}
+
+	lines := renderedTranscriptLines(m.messages, m.pending, m.pendingProcess)
+	if len(lines) == 0 {
+		return selectionPoint{}, false
+	}
+
+	lineIndex := m.viewport.YOffset + (msg.Y - bodyTop)
+	if lineIndex < 0 {
+		lineIndex = 0
+	}
+	if lineIndex >= len(lines) {
+		lineIndex = len(lines) - 1
+	}
+
+	col := clampInt(msg.X, 0, len([]rune(lines[lineIndex])))
+	return selectionPoint{line: lineIndex, col: col}, true
+}
+
+func (m tuiModel) currentSelectionText() string {
+	lines := renderedTranscriptLines(m.messages, m.pending, m.pendingProcess)
+	if len(lines) == 0 {
+		return ""
+	}
+
+	start, end := normalizeSelection(m.selectStart, m.selectEnd)
+	if start.line < 0 || end.line >= len(lines) {
+		return ""
+	}
+
+	var selected []string
+	for i := start.line; i <= end.line; i++ {
+		runes := []rune(lines[i])
+		switch {
+		case start.line == end.line:
+			left := clampInt(start.col, 0, len(runes))
+			right := clampInt(end.col, 0, len(runes))
+			selected = append(selected, string(runes[left:right]))
+		case i == start.line:
+			left := clampInt(start.col, 0, len(runes))
+			selected = append(selected, string(runes[left:]))
+		case i == end.line:
+			right := clampInt(end.col, 0, len(runes))
+			selected = append(selected, string(runes[:right]))
+		default:
+			selected = append(selected, string(runes))
+		}
+	}
+	return strings.TrimRight(strings.Join(selected, "\n"), "\n")
+}
+
+func (m tuiModel) copyLatestAssistantMessage() tuiModel {
+	for i := len(m.messages) - 1; i >= 0; i-- {
+		if m.messages[i].role != "assistant" {
+			continue
+		}
+		return m.copyText(m.messages[i].body, "Copied latest assistant reply to clipboard.")
+	}
+	m.messages = append(m.messages, chatMessage{
+		role: "error",
+		body: "no assistant reply available to copy",
+	})
+	return m
+}
+
+func (m tuiModel) copySessionText() tuiModel {
+	text := buildPlainTranscript(m.messages, m.pending, m.pendingProcess)
+	if strings.TrimSpace(text) == "" {
+		m.messages = append(m.messages, chatMessage{
+			role: "error",
+			body: "no session content available to copy",
+		})
+		return m
+	}
+	return m.copyText(text, "Copied full session transcript to clipboard.")
+}
+
+func (m tuiModel) copyVisibleText() tuiModel {
+	text := visibleTranscriptWindow(
+		buildPlainTranscript(m.messages, m.pending, m.pendingProcess),
+		m.viewport.YOffset,
+		m.viewport.Height,
+	)
+	if strings.TrimSpace(text) == "" {
+		m.messages = append(m.messages, chatMessage{
+			role: "error",
+			body: "no visible content available to copy",
+		})
+		return m
+	}
+	return m.copyText(text, "Copied visible viewport content to clipboard.")
+}
+
+func (m tuiModel) copyText(text, successMessage string) tuiModel {
+	if err := clipboard.WriteAll(text); err != nil {
+		m.messages = append(m.messages, chatMessage{
+			role: "error",
+			body: "clipboard copy failed: " + err.Error(),
+		})
+		return m
+	}
+	m.messages = append(m.messages, chatMessage{
+		role: "system",
+		body: successMessage,
+	})
+	return m
 }
 
 func toChatMessages(messages []llm.Message) []chatMessage {
@@ -653,6 +874,84 @@ func renderErrorMessage(body string) string {
 		out = append(out, errorStyle.Render(prefix+line))
 	}
 	return strings.Join(out, "\n")
+}
+
+func buildPlainTranscript(messages []chatMessage, pending bool, pendingProcess []string) string {
+	var sections []string
+	for _, message := range messages {
+		body := strings.TrimSpace(message.body)
+		if body == "" {
+			continue
+		}
+		switch message.role {
+		case "user":
+			sections = append(sections, "> "+body)
+		case "assistant":
+			sections = append(sections, body)
+		case "error":
+			sections = append(sections, "error: "+body)
+		default:
+			sections = append(sections, body)
+		}
+	}
+	if pending {
+		if process := strings.TrimSpace(strings.Join(pendingProcess, "\n")); process != "" {
+			sections = append(sections, "process:\n"+process)
+		}
+	}
+	return strings.Join(sections, "\n\n")
+}
+
+func visibleTranscriptWindow(text string, offset, height int) string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if len(lines) == 0 || height <= 0 {
+		return ""
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(lines) {
+		return ""
+	}
+	end := offset + height
+	if end > len(lines) {
+		end = len(lines)
+	}
+	return strings.Join(lines[offset:end], "\n")
+}
+
+func renderedTranscriptLines(messages []chatMessage, pending bool, pendingProcess []string) []string {
+	var builder strings.Builder
+	for i, message := range messages {
+		if i > 0 {
+			builder.WriteString("\n\n")
+		}
+		builder.WriteString(ansi.Strip(renderMessage(message)))
+	}
+	if pending {
+		if builder.Len() > 0 {
+			builder.WriteString("\n\n")
+		}
+		builder.WriteString(ansi.Strip(renderPendingProcess(pendingProcess)))
+	}
+	return strings.Split(strings.ReplaceAll(builder.String(), "\r\n", "\n"), "\n")
+}
+
+func normalizeSelection(a, b selectionPoint) (selectionPoint, selectionPoint) {
+	if a.line > b.line || (a.line == b.line && a.col > b.col) {
+		return b, a
+	}
+	return a, b
+}
+
+func clampInt(value, low, high int) int {
+	if value < low {
+		return low
+	}
+	if value > high {
+		return high
+	}
+	return value
 }
 
 func renderPendingProcess(lines []string) string {
