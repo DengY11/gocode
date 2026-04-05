@@ -47,7 +47,13 @@ func New(in io.Reader, out io.Writer) *App {
 
 func (a *App) Run(ctx context.Context) error {
 	model := newTUIModel(ctx, a.engine, a.client)
-	program := tea.NewProgram(model, tea.WithInput(a.in), tea.WithOutput(a.out), tea.WithAltScreen())
+	program := tea.NewProgram(
+		model,
+		tea.WithInput(a.in),
+		tea.WithOutput(a.out),
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
 	_, err := program.Run()
 	return err
 }

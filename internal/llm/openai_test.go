@@ -196,8 +196,8 @@ func TestCompleteTextFallsBackToChatCompletionsAfterGatewayErrors(t *testing.T) 
 	if text != "fallback ok" {
 		t.Fatalf("unexpected text: %q", text)
 	}
-	if responsesCalls != 3 {
-		t.Fatalf("expected 3 responses api attempts, got %d", responsesCalls)
+	if responsesCalls != maxRequestRetries {
+		t.Fatalf("expected %d responses api attempts, got %d", maxRequestRetries, responsesCalls)
 	}
 	if chatCalls != 1 {
 		t.Fatalf("expected 1 chat completions fallback call, got %d", chatCalls)

@@ -17,19 +17,33 @@ import (
 const (
 	defaultCompactThreshold = 14
 	defaultCompactKeepLast  = 6
+	memoryLookbackMessages  = 8
+
+	transcriptKindMessage         = "message"
+	transcriptKindCompactBoundary = "compact_boundary"
 )
 
 type sessionMeta struct {
-	ID        string    `json:"id"`
-	ParentID  string    `json:"parent_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID            string    `json:"id"`
+	ParentID      string    `json:"parent_id,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	SessionMemory string    `json:"session_memory,omitempty"`
+	WorkingMemory string    `json:"working_memory,omitempty"`
 }
 
 type transcriptEntry struct {
-	Role      string    `json:"role"`
-	Text      string    `json:"text"`
+	Kind      string    `json:"kind,omitempty"`
+	Role      string    `json:"role,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Summary   string    `json:"summary,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
+}
+
+type promptHistoryMessage struct {
+	Message           llm.Message
+	FullIndex         int
+	SyntheticBoundary bool
 }
 
 type SessionInfo struct {
@@ -50,11 +64,18 @@ type Session struct {
 	client           *llm.Client
 	id               string
 	parentID         string
-	messages         []llm.Message
+	entries          []transcriptEntry
+	sessionMemory    string
+	workingMemory    string
 	compactThreshold int
 	keepLast         int
 	createdAt        time.Time
 	updatedAt        time.Time
+}
+
+type memoryUpdate struct {
+	SessionMemory string `json:"session_memory"`
+	WorkingMemory string `json:"working_memory"`
 }
 
 func NewStore() (*Store, error) {
@@ -89,7 +110,8 @@ func NewSession(store *Store, client *llm.Client) (*Session, error) {
 func (s *Store) Create(client *llm.Client, parentID string, messages []llm.Message) (*Session, error) {
 	now := time.Now().UTC()
 	id := now.Format("20060102-150405.000000000")
-	if err := s.writeSession(id, parentID, messages, now, now); err != nil {
+	entries := messageEntriesFromMessages(messages, now)
+	if err := s.writeSession(id, parentID, entries, now, now, "", ""); err != nil {
 		return nil, err
 	}
 	if err := s.setLatest(id); err != nil {
@@ -101,7 +123,9 @@ func (s *Store) Create(client *llm.Client, parentID string, messages []llm.Messa
 		client:           client,
 		id:               id,
 		parentID:         parentID,
-		messages:         cloneMessages(messages),
+		entries:          cloneEntries(entries),
+		sessionMemory:    "",
+		workingMemory:    "",
 		compactThreshold: defaultCompactThreshold,
 		keepLast:         defaultCompactKeepLast,
 		createdAt:        now,
@@ -128,7 +152,7 @@ func (s *Store) Load(client *llm.Client, id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	messages, err := s.readTranscript(id)
+	entries, err := s.readTranscript(id)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +165,9 @@ func (s *Store) Load(client *llm.Client, id string) (*Session, error) {
 		client:           client,
 		id:               meta.ID,
 		parentID:         meta.ParentID,
-		messages:         messages,
+		entries:          entries,
+		sessionMemory:    strings.TrimSpace(meta.SessionMemory),
+		workingMemory:    strings.TrimSpace(meta.WorkingMemory),
 		compactThreshold: defaultCompactThreshold,
 		keepLast:         defaultCompactKeepLast,
 		createdAt:        meta.CreatedAt,
@@ -197,12 +223,14 @@ func (s *Store) setLatest(id string) error {
 	return os.WriteFile(s.latestPath, []byte(id), 0o644)
 }
 
-func (s *Store) writeSession(id, parentID string, messages []llm.Message, createdAt, updatedAt time.Time) error {
+func (s *Store) writeSession(id, parentID string, entries []transcriptEntry, createdAt, updatedAt time.Time, sessionMemory, workingMemory string) error {
 	meta := sessionMeta{
-		ID:        id,
-		ParentID:  parentID,
-		CreatedAt: createdAt,
-		UpdatedAt: updatedAt,
+		ID:            id,
+		ParentID:      parentID,
+		CreatedAt:     createdAt,
+		UpdatedAt:     updatedAt,
+		SessionMemory: strings.TrimSpace(sessionMemory),
+		WorkingMemory: strings.TrimSpace(workingMemory),
 	}
 	metaData, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -212,13 +240,9 @@ func (s *Store) writeSession(id, parentID string, messages []llm.Message, create
 		return err
 	}
 
-	lines := make([]string, 0, len(messages))
-	for _, message := range messages {
-		entryData, err := json.Marshal(transcriptEntry{
-			Role:      message.Role,
-			Text:      message.Text,
-			Timestamp: updatedAt,
-		})
+	lines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		entryData, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
@@ -232,12 +256,8 @@ func (s *Store) writeSession(id, parentID string, messages []llm.Message, create
 	return os.WriteFile(s.transcriptPath(id), []byte(content), 0o644)
 }
 
-func (s *Store) appendMessage(id string, message llm.Message, updatedAt time.Time) error {
-	entryData, err := json.Marshal(transcriptEntry{
-		Role:      message.Role,
-		Text:      message.Text,
-		Timestamp: updatedAt,
-	})
+func (s *Store) appendEntry(id string, entry transcriptEntry, updatedAt time.Time) error {
+	entryData, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
@@ -276,7 +296,7 @@ func (s *Store) readMeta(id string) (sessionMeta, error) {
 	return meta, nil
 }
 
-func (s *Store) readTranscript(id string) ([]llm.Message, error) {
+func (s *Store) readTranscript(id string) ([]transcriptEntry, error) {
 	data, err := os.ReadFile(s.transcriptPath(id))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -286,7 +306,7 @@ func (s *Store) readTranscript(id string) ([]llm.Message, error) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	out := make([]llm.Message, 0, len(lines))
+	out := make([]transcriptEntry, 0, len(lines))
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -297,10 +317,7 @@ func (s *Store) readTranscript(id string) ([]llm.Message, error) {
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			continue
 		}
-		out = append(out, llm.Message{
-			Role: entry.Role,
-			Text: entry.Text,
-		})
+		out = append(out, normalizeTranscriptEntry(entry))
 	}
 	return out, nil
 }
@@ -308,20 +325,97 @@ func (s *Store) readTranscript(id string) ([]llm.Message, error) {
 func (s *Session) Snapshot() []llm.Message {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cloneMessages(s.messages)
+	return visibleMessagesFromEntries(s.entries)
+}
+
+func (s *Session) PromptHistory() []llm.Message {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	projected := projectPromptMessages(s.entries)
+	memoryMessages := memoryPromptMessages(s.sessionMemory, s.workingMemory)
+	out := make([]llm.Message, 0, len(memoryMessages)+len(projected))
+	out = append(out, memoryMessages...)
+	for _, item := range projected {
+		out = append(out, item.Message)
+	}
+	return out
+}
+
+func (s *Session) UpdateMemories(ctx context.Context) error {
+	s.mu.RLock()
+	client := s.client
+	entries := cloneEntries(s.entries)
+	info := s.Info()
+	existingSessionMemory := s.sessionMemory
+	existingWorkingMemory := s.workingMemory
+	s.mu.RUnlock()
+
+	if client == nil {
+		return nil
+	}
+
+	recent := recentPromptMessages(entries, memoryLookbackMessages)
+	if len(recent) == 0 {
+		return nil
+	}
+
+	raw, err := client.CompleteText(ctx, llm.TextRequest{
+		System: `You maintain two concise memories for a coding agent session.
+Return strict JSON only with this exact shape:
+{"session_memory":"...","working_memory":"..."}
+Rules:
+- session_memory: durable facts, decisions, constraints, preferences, important files, and project context that remain useful in later turns
+- working_memory: current task state, active plan, progress, blockers, and next steps; clear stale finished work
+- keep both concise and information-dense
+- merge with existing memory when still relevant
+- use an empty string when a memory section should be empty`,
+		Input: buildMemoryUpdateInput(existingSessionMemory, existingWorkingMemory, recent),
+	})
+	if err != nil {
+		return nil
+	}
+
+	update, ok := parseMemoryUpdate(raw)
+	if !ok {
+		return nil
+	}
+
+	sessionMemory := strings.TrimSpace(update.SessionMemory)
+	workingMemory := strings.TrimSpace(update.WorkingMemory)
+	if sessionMemory == strings.TrimSpace(existingSessionMemory) &&
+		workingMemory == strings.TrimSpace(existingWorkingMemory) {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionMemory = sessionMemory
+	s.workingMemory = workingMemory
+	s.updatedAt = time.Now().UTC()
+	return s.store.writeSession(
+		info.ID,
+		info.ParentID,
+		s.entries,
+		info.CreatedAt,
+		s.updatedAt,
+		s.sessionMemory,
+		s.workingMemory,
+	)
 }
 
 func (s *Session) Append(role, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	message := llm.Message{
-		Role: role,
-		Text: text,
+	entry := transcriptEntry{
+		Kind:      transcriptKindMessage,
+		Role:      role,
+		Text:      text,
+		Timestamp: time.Now().UTC(),
 	}
-	s.messages = append(s.messages, message)
-	s.updatedAt = time.Now().UTC()
-	return s.store.appendMessage(s.id, message, s.updatedAt)
+	s.entries = append(s.entries, entry)
+	s.updatedAt = entry.Timestamp
+	return s.store.appendEntry(s.id, entry, s.updatedAt)
 }
 
 func (s *Session) Clear(ctx context.Context) error {
@@ -334,7 +428,9 @@ func (s *Session) Clear(ctx context.Context) error {
 	defer s.mu.Unlock()
 	s.id = fresh.id
 	s.parentID = fresh.parentID
-	s.messages = nil
+	s.entries = nil
+	s.sessionMemory = ""
+	s.workingMemory = ""
 	s.createdAt = fresh.createdAt
 	s.updatedAt = fresh.updatedAt
 	return nil
@@ -342,12 +438,27 @@ func (s *Session) Clear(ctx context.Context) error {
 
 func (s *Session) Fork() error {
 	s.mu.RLock()
-	messages := cloneMessages(s.messages)
+	entries := cloneEntries(s.entries)
 	parentID := s.id
 	s.mu.RUnlock()
 
-	fresh, err := s.store.Create(s.client, parentID, messages)
+	fresh, err := s.store.Create(s.client, parentID, visibleMessagesFromEntries(entries))
 	if err != nil {
+		return err
+	}
+	fresh.entries = entries
+	fresh.sessionMemory = s.sessionMemory
+	fresh.workingMemory = s.workingMemory
+	fresh.updatedAt = time.Now().UTC()
+	if err := s.store.writeSession(
+		fresh.id,
+		fresh.parentID,
+		fresh.entries,
+		fresh.createdAt,
+		fresh.updatedAt,
+		fresh.sessionMemory,
+		fresh.workingMemory,
+	); err != nil {
 		return err
 	}
 
@@ -355,7 +466,9 @@ func (s *Session) Fork() error {
 	defer s.mu.Unlock()
 	s.id = fresh.id
 	s.parentID = fresh.parentID
-	s.messages = cloneMessages(fresh.messages)
+	s.entries = cloneEntries(fresh.entries)
+	s.sessionMemory = fresh.sessionMemory
+	s.workingMemory = fresh.workingMemory
 	s.createdAt = fresh.createdAt
 	s.updatedAt = fresh.updatedAt
 	return nil
@@ -371,7 +484,9 @@ func (s *Session) Resume(id string) error {
 	defer s.mu.Unlock()
 	s.id = loaded.id
 	s.parentID = loaded.parentID
-	s.messages = cloneMessages(loaded.messages)
+	s.entries = cloneEntries(loaded.entries)
+	s.sessionMemory = loaded.sessionMemory
+	s.workingMemory = loaded.workingMemory
 	s.createdAt = loaded.createdAt
 	s.updatedAt = loaded.updatedAt
 	return nil
@@ -395,44 +510,251 @@ func (s *Session) List(limit int) ([]SessionInfo, error) {
 func (s *Session) MaybeCompact(ctx context.Context) error {
 	s.mu.RLock()
 	client := s.client
-	messages := cloneMessages(s.messages)
+	entries := cloneEntries(s.entries)
 	threshold := s.compactThreshold
 	keepLast := s.keepLast
 	info := s.Info()
 	s.mu.RUnlock()
 
-	if client == nil || len(messages) <= threshold || keepLast <= 0 || len(messages) <= keepLast {
+	if client == nil || keepLast <= 0 {
 		return nil
 	}
 
-	older := messages[:len(messages)-keepLast]
-	recent := messages[len(messages)-keepLast:]
+	projected := projectPromptMessages(entries)
+	if len(projected) <= threshold || len(projected) <= keepLast {
+		return nil
+	}
+
+	older := projected[:len(projected)-keepLast]
+	insertAt, summaryInput := compactableOlderSegment(older)
+	if insertAt < 0 || len(summaryInput) == 0 {
+		return nil
+	}
+
 	summary, err := client.CompleteText(ctx, llm.TextRequest{
 		System: `Summarize the earlier conversation for future turns.
 Preserve user goals, constraints, decisions, file paths, and unresolved questions.
 Return concise plain text.`,
-		Input: formatMessagesForSummary(older),
+		Input: formatMessagesForSummary(summaryInput),
 	})
 	if err != nil {
 		return nil
 	}
 
-	compacted := append([]llm.Message{{
-		Role: "system",
-		Text: "Conversation summary:\n" + strings.TrimSpace(summary),
-	}}, recent...)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil
+	}
+
+	boundary := transcriptEntry{
+		Kind:      transcriptKindCompactBoundary,
+		Summary:   summary,
+		Timestamp: time.Now().UTC(),
+	}
+	nextEntries := insertTranscriptEntry(entries, insertAt+1, boundary)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.messages = compacted
-	s.updatedAt = time.Now().UTC()
-	return s.store.writeSession(info.ID, info.ParentID, compacted, info.CreatedAt, s.updatedAt)
+	s.entries = nextEntries
+	s.updatedAt = boundary.Timestamp
+	return s.store.writeSession(
+		info.ID,
+		info.ParentID,
+		nextEntries,
+		info.CreatedAt,
+		s.updatedAt,
+		s.sessionMemory,
+		s.workingMemory,
+	)
 }
 
-func cloneMessages(messages []llm.Message) []llm.Message {
-	out := make([]llm.Message, len(messages))
-	copy(out, messages)
+func cloneEntries(entries []transcriptEntry) []transcriptEntry {
+	out := make([]transcriptEntry, len(entries))
+	copy(out, entries)
 	return out
+}
+
+func messageEntriesFromMessages(messages []llm.Message, timestamp time.Time) []transcriptEntry {
+	out := make([]transcriptEntry, 0, len(messages))
+	for _, message := range messages {
+		out = append(out, transcriptEntry{
+			Kind:      transcriptKindMessage,
+			Role:      message.Role,
+			Text:      message.Text,
+			Timestamp: timestamp,
+		})
+	}
+	return out
+}
+
+func visibleMessagesFromEntries(entries []transcriptEntry) []llm.Message {
+	out := make([]llm.Message, 0, len(entries))
+	for _, entry := range entries {
+		if !isMessageEntry(entry) {
+			continue
+		}
+		out = append(out, llm.Message{
+			Role: entry.Role,
+			Text: entry.Text,
+		})
+	}
+	return out
+}
+
+func projectPromptMessages(entries []transcriptEntry) []promptHistoryMessage {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	lastBoundary := -1
+	for i := len(entries) - 1; i >= 0; i-- {
+		if isCompactBoundaryEntry(entries[i]) {
+			lastBoundary = i
+			break
+		}
+	}
+
+	out := make([]promptHistoryMessage, 0, len(entries))
+	if lastBoundary >= 0 {
+		summary := strings.TrimSpace(entries[lastBoundary].Summary)
+		if summary != "" {
+			out = append(out, promptHistoryMessage{
+				Message: llm.Message{
+					Role: "system",
+					Text: "Conversation summary:\n" + summary,
+				},
+				FullIndex:         lastBoundary,
+				SyntheticBoundary: true,
+			})
+		}
+	}
+
+	for i, entry := range entries {
+		if i <= lastBoundary || !isMessageEntry(entry) {
+			continue
+		}
+		out = append(out, promptHistoryMessage{
+			Message: llm.Message{
+				Role: entry.Role,
+				Text: entry.Text,
+			},
+			FullIndex: i,
+		})
+	}
+	return out
+}
+
+func memoryPromptMessages(sessionMemory, workingMemory string) []llm.Message {
+	out := make([]llm.Message, 0, 2)
+	if text := strings.TrimSpace(sessionMemory); text != "" {
+		out = append(out, llm.Message{
+			Role: "system",
+			Text: "Session memory:\n" + text,
+		})
+	}
+	if text := strings.TrimSpace(workingMemory); text != "" {
+		out = append(out, llm.Message{
+			Role: "system",
+			Text: "Working memory:\n" + text,
+		})
+	}
+	return out
+}
+
+func recentPromptMessages(entries []transcriptEntry, limit int) []llm.Message {
+	projected := projectPromptMessages(entries)
+	if len(projected) == 0 {
+		return nil
+	}
+	if limit > 0 && len(projected) > limit {
+		projected = projected[len(projected)-limit:]
+	}
+	out := make([]llm.Message, 0, len(projected))
+	for _, item := range projected {
+		out = append(out, item.Message)
+	}
+	return out
+}
+
+func buildMemoryUpdateInput(sessionMemory, workingMemory string, recent []llm.Message) string {
+	var builder strings.Builder
+	builder.WriteString("Existing session memory:\n")
+	builder.WriteString(firstNonEmpty(strings.TrimSpace(sessionMemory), "(empty)"))
+	builder.WriteString("\n\nExisting working memory:\n")
+	builder.WriteString(firstNonEmpty(strings.TrimSpace(workingMemory), "(empty)"))
+	builder.WriteString("\n\nRecent conversation context:\n")
+	builder.WriteString(formatMessagesForSummary(recent))
+	return builder.String()
+}
+
+func parseMemoryUpdate(raw string) (memoryUpdate, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return memoryUpdate{}, false
+	}
+
+	var update memoryUpdate
+	if err := json.Unmarshal([]byte(raw), &update); err == nil {
+		return update, true
+	}
+
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return memoryUpdate{}, false
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &update); err != nil {
+		return memoryUpdate{}, false
+	}
+	return update, true
+}
+
+func compactableOlderSegment(messages []promptHistoryMessage) (int, []llm.Message) {
+	out := make([]llm.Message, 0, len(messages))
+	insertAt := -1
+	for _, item := range messages {
+		out = append(out, item.Message)
+		if !item.SyntheticBoundary {
+			insertAt = item.FullIndex
+		}
+	}
+	return insertAt, out
+}
+
+func insertTranscriptEntry(entries []transcriptEntry, index int, entry transcriptEntry) []transcriptEntry {
+	if index < 0 {
+		index = 0
+	}
+	if index > len(entries) {
+		index = len(entries)
+	}
+
+	out := make([]transcriptEntry, 0, len(entries)+1)
+	out = append(out, entries[:index]...)
+	out = append(out, entry)
+	out = append(out, entries[index:]...)
+	return out
+}
+
+func normalizeTranscriptEntry(entry transcriptEntry) transcriptEntry {
+	switch entry.Kind {
+	case "", transcriptKindMessage:
+		entry.Kind = transcriptKindMessage
+	case transcriptKindCompactBoundary:
+	default:
+		if strings.TrimSpace(entry.Role) != "" || strings.TrimSpace(entry.Text) != "" {
+			entry.Kind = transcriptKindMessage
+		}
+	}
+	return entry
+}
+
+func isMessageEntry(entry transcriptEntry) bool {
+	return normalizeTranscriptEntry(entry).Kind == transcriptKindMessage
+}
+
+func isCompactBoundaryEntry(entry transcriptEntry) bool {
+	return normalizeTranscriptEntry(entry).Kind == transcriptKindCompactBoundary
 }
 
 func formatMessagesForSummary(messages []llm.Message) string {
@@ -449,4 +771,13 @@ func formatMessagesForSummary(messages []llm.Message) string {
 		builder.WriteString("\n\n")
 	}
 	return builder.String()
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

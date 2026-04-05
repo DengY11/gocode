@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"minicodex/internal/agent"
@@ -125,7 +126,7 @@ func TestQueryEngineForkAndResume(t *testing.T) {
 	}
 }
 
-func TestSessionCompactionRewritesHistory(t *testing.T) {
+func TestSessionCompactionProjectsPromptHistoryBehindBoundary(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,14 +179,229 @@ func TestSessionCompactionRewritesHistory(t *testing.T) {
 		t.Fatalf("MaybeCompact failed: %v", err)
 	}
 
-	messages := session.Snapshot()
-	if len(messages) != 3 {
-		t.Fatalf("expected compacted message count 3, got %d", len(messages))
+	uiMessages := session.Snapshot()
+	if len(uiMessages) != 6 {
+		t.Fatalf("expected full UI history to keep 6 messages, got %d", len(uiMessages))
 	}
-	if messages[0].Role != "system" {
-		t.Fatalf("expected first compacted message to be system, got %#v", messages[0])
+	if uiMessages[0].Text != "u1" || uiMessages[5].Text != "a3" {
+		t.Fatalf("expected original scrollback to be preserved, got %#v", uiMessages)
 	}
-	if messages[1].Text != "u3" || messages[2].Text != "a3" {
-		t.Fatalf("expected last two messages preserved, got %#v", messages)
+
+	promptHistory := session.PromptHistory()
+	if len(promptHistory) != 3 {
+		t.Fatalf("expected compacted prompt history count 3, got %d", len(promptHistory))
+	}
+	if promptHistory[0].Role != "system" || promptHistory[0].Text != "Conversation summary:\nsummary text" {
+		t.Fatalf("expected prompt history to start with boundary summary, got %#v", promptHistory[0])
+	}
+	if promptHistory[1].Text != "u3" || promptHistory[2].Text != "a3" {
+		t.Fatalf("expected last two prompt messages preserved, got %#v", promptHistory)
+	}
+}
+
+func TestSessionResumePreservesCompactBoundaryProjection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp_compact",
+			"output":[
+				{
+					"type":"message",
+					"role":"assistant",
+					"content":[
+						{"type":"output_text","text":"summary text"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", server.URL)
+	t.Setenv("OPENAI_MODEL", "test-model")
+	client := llm.NewClientFromEnv()
+
+	store, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	session, err := store.Create(client, "", nil)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	session.compactThreshold = 4
+	session.keepLast = 2
+
+	for _, message := range []llm.Message{
+		{Role: "user", Text: "u1"},
+		{Role: "assistant", Text: "a1"},
+		{Role: "user", Text: "u2"},
+		{Role: "assistant", Text: "a2"},
+		{Role: "user", Text: "u3"},
+		{Role: "assistant", Text: "a3"},
+	} {
+		if err := session.Append(message.Role, message.Text); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+	}
+
+	if err := session.MaybeCompact(context.Background()); err != nil {
+		t.Fatalf("MaybeCompact failed: %v", err)
+	}
+
+	resumed, err := store.Load(client, session.Info().ID)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	promptHistory := resumed.PromptHistory()
+	if len(promptHistory) != 3 {
+		t.Fatalf("expected resumed prompt history count 3, got %d", len(promptHistory))
+	}
+	if promptHistory[0].Role != "system" || promptHistory[0].Text != "Conversation summary:\nsummary text" {
+		t.Fatalf("expected resumed boundary summary, got %#v", promptHistory[0])
+	}
+	if promptHistory[1].Text != "u3" || promptHistory[2].Text != "a3" {
+		t.Fatalf("expected resumed recent prompt messages, got %#v", promptHistory)
+	}
+}
+
+func TestSessionUpdateMemoriesProjectsPersistentMemory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp_memory",
+			"output":[
+				{
+					"type":"message",
+					"role":"assistant",
+					"content":[
+						{"type":"output_text","text":"{\"session_memory\":\"Project: gocode local agent\\nConstraint: keep changes small\",\"working_memory\":\"Current task: add memory support\\nDone: compact boundary\\nNext: wire memory into prompt\"}"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", server.URL)
+	t.Setenv("OPENAI_MODEL", "test-model")
+	client := llm.NewClientFromEnv()
+
+	store, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	session, err := store.Create(client, "", nil)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	if err := session.Append("user", "add memory support"); err != nil {
+		t.Fatalf("Append failed: %v", err)
+	}
+	if err := session.Append("assistant", "implemented compact boundary first"); err != nil {
+		t.Fatalf("Append failed: %v", err)
+	}
+	if err := session.UpdateMemories(context.Background()); err != nil {
+		t.Fatalf("UpdateMemories failed: %v", err)
+	}
+
+	promptHistory := session.PromptHistory()
+	if len(promptHistory) != 4 {
+		t.Fatalf("expected 4 prompt messages with memory prefixes, got %d", len(promptHistory))
+	}
+	if promptHistory[0].Role != "system" || !strings.HasPrefix(promptHistory[0].Text, "Session memory:\nProject: gocode local agent") {
+		t.Fatalf("expected session memory prefix, got %#v", promptHistory[0])
+	}
+	if promptHistory[1].Role != "system" || !strings.HasPrefix(promptHistory[1].Text, "Working memory:\nCurrent task: add memory support") {
+		t.Fatalf("expected working memory prefix, got %#v", promptHistory[1])
+	}
+
+	uiMessages := session.Snapshot()
+	if len(uiMessages) != 2 {
+		t.Fatalf("expected UI transcript to stay at 2 visible messages, got %d", len(uiMessages))
+	}
+
+	resumed, err := store.Load(client, session.Info().ID)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	resumedPromptHistory := resumed.PromptHistory()
+	if len(resumedPromptHistory) != 4 {
+		t.Fatalf("expected resumed prompt history with memory prefixes, got %d", len(resumedPromptHistory))
+	}
+	if !strings.HasPrefix(resumedPromptHistory[0].Text, "Session memory:\nProject: gocode local agent") {
+		t.Fatalf("expected resumed session memory, got %#v", resumedPromptHistory[0])
+	}
+	if !strings.HasPrefix(resumedPromptHistory[1].Text, "Working memory:\nCurrent task: add memory support") {
+		t.Fatalf("expected resumed working memory, got %#v", resumedPromptHistory[1])
+	}
+}
+
+func TestQueryEngineSecondTurnIncludesSessionAndWorkingMemory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp_memory",
+			"output":[
+				{
+					"type":"message",
+					"role":"assistant",
+					"content":[
+						{"type":"output_text","text":"{\"session_memory\":\"Remembered: user is extending the agent\",\"working_memory\":\"Current task: improve session memory\"}"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", server.URL)
+	t.Setenv("OPENAI_MODEL", "test-model")
+	client := llm.NewClientFromEnv()
+
+	registry := tools.NewRegistry()
+	worker := &stubWorker{}
+	coordinator := agent.NewCoordinator(nil, worker)
+	engine, err := NewQueryEngine(registry, coordinator, client)
+	if err != nil {
+		t.Fatalf("NewQueryEngine failed: %v", err)
+	}
+
+	if _, err := engine.Submit(context.Background(), "first turn"); err != nil {
+		t.Fatalf("first submit failed: %v", err)
+	}
+	if _, err := engine.Submit(context.Background(), "second turn"); err != nil {
+		t.Fatalf("second submit failed: %v", err)
+	}
+
+	if len(worker.histories) != 2 {
+		t.Fatalf("expected 2 worker calls, got %d", len(worker.histories))
+	}
+	second := worker.histories[1]
+	if len(second) != 4 {
+		t.Fatalf("expected 4 history messages on second turn, got %d", len(second))
+	}
+	if second[0].Role != "system" || !strings.HasPrefix(second[0].Text, "Session memory:\nRemembered: user is extending the agent") {
+		t.Fatalf("expected second-turn session memory, got %#v", second[0])
+	}
+	if second[1].Role != "system" || !strings.HasPrefix(second[1].Text, "Working memory:\nCurrent task: improve session memory") {
+		t.Fatalf("expected second-turn working memory, got %#v", second[1])
+	}
+	if second[2].Role != "user" || second[2].Text != "first turn" {
+		t.Fatalf("unexpected second-turn history[2]: %#v", second[2])
+	}
+	if second[3].Role != "assistant" || second[3].Text != "echo: first turn" {
+		t.Fatalf("unexpected second-turn history[3]: %#v", second[3])
 	}
 }

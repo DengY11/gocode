@@ -15,6 +15,7 @@ import (
 
 	"minicodex/internal/engine"
 	"minicodex/internal/llm"
+	"minicodex/internal/progress"
 )
 
 var (
@@ -74,6 +75,10 @@ type queryResultMsg struct {
 	err    error
 }
 
+type queryProgressMsg struct {
+	event progress.Event
+}
+
 type tuiModel struct {
 	ctx            context.Context
 	engine         *engine.QueryEngine
@@ -84,6 +89,9 @@ type tuiModel struct {
 	height         int
 	messages       []chatMessage
 	pending        bool
+	pendingProcess []string
+	pendingStream  <-chan tea.Msg
+	autoScroll     bool
 	showModelMenu  bool
 	modelIndex     int
 	commandMatches []commandDef
@@ -109,13 +117,14 @@ func newTUIModel(ctx context.Context, engine *engine.QueryEngine, client *llm.Cl
 	})
 
 	return tuiModel{
-		ctx:      ctx,
-		engine:   engine,
-		client:   client,
-		input:    ti,
-		viewport: vp,
-		models:   models,
-		messages: toChatMessages(engine.SessionMessages()),
+		ctx:        ctx,
+		engine:     engine,
+		client:     client,
+		input:      ti,
+		viewport:   vp,
+		autoScroll: true,
+		models:     models,
+		messages:   toChatMessages(engine.SessionMessages()),
 	}
 }
 
@@ -132,6 +141,13 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.viewport.Height = max(8, msg.Height-8-inputAreaHeight(m))
 		m.syncViewport()
 		return m, nil
+
+	case tea.MouseMsg:
+		var cmd tea.Cmd
+		m.viewport, cmd = m.viewport.Update(msg)
+		m.autoScroll = m.viewport.AtBottom()
+		m.syncViewport()
+		return m, cmd
 
 	case tea.KeyMsg:
 		if m.showModelMenu {
@@ -160,15 +176,34 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 			m.pending = true
+			m.pendingProcess = []string{"starting request"}
+			m.autoScroll = true
 			m.messages = append(m.messages, chatMessage{role: "user", body: value})
 			m.input.SetValue("")
 			m.refreshCommandHints()
 			m.syncViewport()
-			return m, runQueryCmd(m.ctx, m.engine, value)
+			stream := makeQueryStream(m.ctx, m.engine, value)
+			m.pendingStream = stream
+			return m, waitQueryStreamCmd(stream)
 		}
+
+	case queryProgressMsg:
+		if msg.event.Message != "" {
+			m.pendingProcess = append(m.pendingProcess, msg.event.Message)
+			if len(m.pendingProcess) > 16 {
+				m.pendingProcess = m.pendingProcess[len(m.pendingProcess)-16:]
+			}
+		}
+		m.syncViewport()
+		if m.pendingStream != nil {
+			return m, waitQueryStreamCmd(m.pendingStream)
+		}
+		return m, nil
 
 	case queryResultMsg:
 		m.pending = false
+		m.pendingProcess = nil
+		m.pendingStream = nil
 		if msg.err != nil {
 			if pending := m.engine.PendingApproval(); pending != nil {
 				m.messages = append(m.messages, chatMessage{
@@ -370,6 +405,9 @@ func (m *tuiModel) refreshCommandHints() {
 }
 
 func (m *tuiModel) syncViewport() {
+	wasAtBottom := m.viewport.AtBottom()
+	prevOffset := m.viewport.YOffset
+
 	var builder strings.Builder
 	for i, message := range m.messages {
 		if i > 0 {
@@ -381,10 +419,15 @@ func (m *tuiModel) syncViewport() {
 		if builder.Len() > 0 {
 			builder.WriteString("\n\n")
 		}
-		builder.WriteString(mutedStyle.Render("• thinking..."))
+		builder.WriteString(renderPendingProcess(m.pendingProcess))
 	}
 	m.viewport.SetContent(builder.String())
-	m.viewport.GotoBottom()
+	if m.autoScroll || wasAtBottom {
+		m.viewport.GotoBottom()
+		m.autoScroll = true
+		return
+	}
+	m.viewport.SetYOffset(prevOffset)
 }
 
 func (m tuiModel) renderHeader() string {
@@ -457,7 +500,7 @@ func renderMessage(message chatMessage) string {
 	case "assistant":
 		return renderAssistantMessage(message.body)
 	case "error":
-		return "• " + errorStyle.Render("error: ") + message.body
+		return renderErrorMessage(message.body)
 	default:
 		return mutedStyle.Render(message.body)
 	}
@@ -481,19 +524,36 @@ func pendingLabel(pending bool) string {
 	return "ready"
 }
 
-func runQueryCmd(ctx context.Context, engine *engine.QueryEngine, prompt string) tea.Cmd {
-	return func() tea.Msg {
+func makeQueryStream(ctx context.Context, engine *engine.QueryEngine, prompt string) <-chan tea.Msg {
+	stream := make(chan tea.Msg, 128)
+	go func() {
+		defer close(stream)
+
 		start := time.Now()
-		result, err := engine.Submit(ctx, prompt)
+		result, err := engine.SubmitWithProgress(ctx, prompt, func(event progress.Event) {
+			stream <- queryProgressMsg{event: event}
+		})
 		if err != nil {
-			return queryResultMsg{prompt: prompt, err: err}
+			stream <- queryResultMsg{prompt: prompt, err: err}
+			return
 		}
 
 		reply := result.Render()
 		if elapsed := time.Since(start).Round(time.Millisecond); elapsed > 0 {
 			reply += fmt.Sprintf("\n\ncompleted in %s", elapsed)
 		}
-		return queryResultMsg{prompt: prompt, reply: reply}
+		stream <- queryResultMsg{prompt: prompt, reply: reply}
+	}()
+	return stream
+}
+
+func waitQueryStreamCmd(stream <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-stream
+		if !ok {
+			return nil
+		}
+		return msg
 	}
 }
 
@@ -568,6 +628,46 @@ func renderAssistantMessage(body string) string {
 			prefix = "• "
 		}
 		out = append(out, assistantStyle.Render(prefix+line))
+	}
+	return strings.Join(out, "\n")
+}
+
+func renderErrorMessage(body string) string {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	if len(lines) == 0 {
+		return errorStyle.Render("• error")
+	}
+
+	var out []string
+	for i, line := range lines {
+		line = strings.TrimRight(line, " ")
+		if line == "" {
+			out = append(out, "")
+			continue
+		}
+		prefix := "  "
+		if i == 0 {
+			prefix = "• "
+			line = "error: " + line
+		}
+		out = append(out, errorStyle.Render(prefix+line))
+	}
+	return strings.Join(out, "\n")
+}
+
+func renderPendingProcess(lines []string) string {
+	if len(lines) == 0 {
+		return mutedStyle.Render("• thinking...")
+	}
+
+	var out []string
+	out = append(out, mutedStyle.Render("• process"))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		out = append(out, mutedStyle.Render("  ")+assistantStyle.Render(line))
 	}
 	return strings.Join(out, "\n")
 }

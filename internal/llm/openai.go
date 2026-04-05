@@ -25,6 +25,8 @@ type Client struct {
 	httpClient *http.Client
 }
 
+const maxRequestRetries = 5
+
 type apiError struct {
 	StatusCode int
 	Body       string
@@ -404,7 +406,7 @@ func (c *Client) createResponse(ctx context.Context, body requestBody) (response
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxRequestRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/responses", bytes.NewReader(payload))
 		if err != nil {
 			return responseBody{}, err
@@ -440,7 +442,7 @@ func (c *Client) createResponse(ctx context.Context, body requestBody) (response
 			}
 		}
 
-		if attempt < 2 {
+		if attempt < maxRequestRetries-1 {
 			select {
 			case <-ctx.Done():
 				return responseBody{}, ctx.Err()
@@ -459,7 +461,7 @@ func (c *Client) createChatCompletion(ctx context.Context, body chatCompletionsR
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxRequestRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
 		if err != nil {
 			return chatCompletionsResponse{}, err
@@ -495,7 +497,7 @@ func (c *Client) createChatCompletion(ctx context.Context, body chatCompletionsR
 			}
 		}
 
-		if attempt < 2 {
+		if attempt < maxRequestRetries-1 {
 			select {
 			case <-ctx.Done():
 				return chatCompletionsResponse{}, ctx.Err()

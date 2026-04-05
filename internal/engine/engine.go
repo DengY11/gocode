@@ -7,15 +7,18 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"minicodex/internal/agent"
 	"minicodex/internal/llm"
+	"minicodex/internal/progress"
 	"minicodex/internal/tools"
 )
 
 type QueryEngine struct {
 	registry    *tools.Registry
 	coordinator *agent.Coordinator
+	progressDB  *progress.Store
 	session     *Session
 	pending     *PendingApproval
 }
@@ -36,6 +39,10 @@ func NewQueryEngine(registry *tools.Registry, coordinator *agent.Coordinator, cl
 	if err != nil {
 		return nil, err
 	}
+	progressStore, err := progress.NewStore()
+	if err != nil {
+		return nil, err
+	}
 	session, err := NewSession(store, client)
 	if err != nil {
 		return nil, err
@@ -44,12 +51,41 @@ func NewQueryEngine(registry *tools.Registry, coordinator *agent.Coordinator, cl
 	return &QueryEngine{
 		registry:    registry,
 		coordinator: coordinator,
+		progressDB:  progressStore,
 		session:     session,
 	}, nil
 }
 
 func (e *QueryEngine) Submit(ctx context.Context, input string) (Result, error) {
-	history := e.session.Snapshot()
+	return e.SubmitWithProgress(ctx, input, nil)
+}
+
+func (e *QueryEngine) SubmitWithProgress(ctx context.Context, input string, onProgress func(progress.Event)) (Result, error) {
+	sessionInfo := e.session.Info()
+	runID := time.Now().UTC().Format("20060102-150405.000000000")
+	var sequence int64
+
+	reporter := func(event progress.Event) {
+		event.Sequence = sequence + 1
+		sequence++
+		event.RunID = runID
+		event.SessionID = sessionInfo.ID
+		if event.CreatedAt.IsZero() {
+			event.CreatedAt = time.Now().UTC()
+		}
+		if onProgress != nil {
+			onProgress(event)
+		}
+		if e.progressDB != nil {
+			_ = e.progressDB.Append(event)
+		}
+	}
+
+	ctx = progress.WithReporter(ctx, reporter)
+	progress.Report(ctx, "system", "started request")
+
+	history := e.session.PromptHistory()
+	progress.Report(ctx, "context", fmt.Sprintf("loaded %d context message(s)", len(history)))
 	run, err := e.coordinator.Run(ctx, input, history)
 	if err != nil {
 		var approvalErr *tools.ApprovalRequiredError
@@ -60,17 +96,26 @@ func (e *QueryEngine) Submit(ctx context.Context, input string) (Result, error) 
 				Payload: approvalErr.Payload,
 			}
 		}
+		progress.Report(ctx, "error", err.Error())
 		return Result{}, err
 	}
 	e.pending = nil
 
 	if err := e.session.Append("user", input); err != nil {
+		progress.Report(ctx, "error", err.Error())
 		return Result{}, err
 	}
 	if err := e.session.Append("assistant", run.Reply); err != nil {
+		progress.Report(ctx, "error", err.Error())
 		return Result{}, err
 	}
+	progress.Report(ctx, "context", "saved transcript turn")
+
+	progress.Report(ctx, "context", "checking compact boundary")
 	_ = e.session.MaybeCompact(ctx)
+	progress.Report(ctx, "context", "refreshing session memory")
+	_ = e.session.UpdateMemories(ctx)
+	progress.Report(ctx, "system", "completed request")
 
 	return Result{
 		Reply: run.Reply,
@@ -174,9 +219,9 @@ func (r Result) Render() string {
 		return r.Reply
 	}
 
-	out := r.Reply + "\ntrace:"
-	for _, step := range r.Trace {
-		out += "\n- " + step
+	out := r.Reply + "\n\nprocess:"
+	for i, step := range r.Trace {
+		out += fmt.Sprintf("\n%d. %s", i+1, step)
 	}
 	return out
 }
